@@ -3,9 +3,10 @@ import argparse
 import torch
 from torchvision import datasets, transforms
 
-from .utils import sample_images, save_grid_image, save_run_metadata, make_run_id, quantization_presets
+from .utils import sample_images, save_grid_image, save_run_metadata, make_run_id, quantization_presets, is_binary_preset
 from src.patchhub import LabelSubset
 from src.patchhub.quantization import QuantizedDataset
+from src.patchhub.resize import ResizedDataset
 
 
 def parse_args():
@@ -57,26 +58,55 @@ def main():
     print(f"Índices selecionados: {indices}")
     print(f"Rótulos: {labels}")
 
-    # --- Demonstração simples de variações de quantização ---
+    # --- Demonstração simples de variações de quantização + resize ---
     presets = quantization_presets()  # definido em utils.py
     for preset_name, ops in presets.items():
+        # Quantização básica (saida em torch para compat com save_grid_image)
         qdataset = QuantizedDataset(subset, ops=ops, cache=True, output_format="torch")
-        qbatch, qindices, qlabels, qseed = sample_images(qdataset, num=args.num, seed=args.seed)
 
-        q_run_id = make_run_id()
-        q_png_path = save_grid_image(qbatch, base_output_dir=args.output_dir, run_id=q_run_id, cols=args.cols, split=split_name)
-        q_json_path = save_run_metadata(
+        # Dois casos de resize conforme solicitado:
+        #  - 14x14 com NEAREST (mais clean)
+        #  - 7x7 com LANCZOS (mais artefatos)
+        rd_14 = ResizedDataset(qdataset, size_spec="p:14x14", mode="NEAREST", cache=True, output_format="torch")
+        rd_7 = ResizedDataset(qdataset, size_spec="p:7x7", mode="LANCZOS", cache=True, output_format="torch")
+
+        # Amostra batches redimensionados
+        batch_14, indices_14, labels_14, seed_14 = sample_images(rd_14, num=args.num, seed=args.seed)
+        batch_7, indices_7, labels_7, seed_7 = sample_images(rd_7, num=args.num, seed=args.seed)
+
+        # Se o preset produz imagens binarias, mantemos a binaridade após o resize.
+        if is_binary_preset(ops):
+            # threshold 0.5 para re-binarizar (mantém exatamente 0/1)
+            batch_14 = (batch_14 >= 0.5).float()
+            batch_7 = (batch_7 >= 0.5).float()
+
+        # Salva resultados 14x14
+        run_id_14 = make_run_id()
+        png_path_14 = save_grid_image(batch_14, base_output_dir=args.output_dir, run_id=run_id_14, cols=args.cols, split=split_name)
+        json_path_14 = save_run_metadata(
             base_output_dir=args.output_dir,
-            run_id=q_run_id,
-            indices=qindices,
-            labels=qlabels,
-            seed=qseed,
+            run_id=run_id_14,
+            indices=indices_14,
+            labels=labels_14,
+            seed=seed_14,
             split=split_name,
-            dataset_name=f"MNIST|quant:{preset_name}",
+            dataset_name=f"MNIST|quant:{preset_name}|resize:14x14_NEAREST",
         )
+        print(f"[{preset_name} -> 14x14] PNG salvo: {png_path_14} | JSON: {json_path_14}")
 
-        print(f"[quant:{preset_name}] PNG salvo:  {q_png_path}")
-        print(f"[quant:{preset_name}] JSON salvo: {q_json_path}")
+        # Salva resultados 7x7
+        run_id_7 = make_run_id()
+        png_path_7 = save_grid_image(batch_7, base_output_dir=args.output_dir, run_id=run_id_7, cols=args.cols, split=split_name)
+        json_path_7 = save_run_metadata(
+            base_output_dir=args.output_dir,
+            run_id=run_id_7,
+            indices=indices_7,
+            labels=labels_7,
+            seed=seed_7,
+            split=split_name,
+            dataset_name=f"MNIST|quant:{preset_name}|resize:7x7_LANCZOS",
+        )
+        print(f"[{preset_name} -> 7x7] PNG salvo: {png_path_7} | JSON: {json_path_7}")
 
 
 if __name__ == "__main__":
