@@ -149,10 +149,22 @@ def save_grid_image(
 ) -> str:
     """
     Salva grid (batch N,C,H,W) em fpath (arquivo png). Retorna fpath.
+    Agora faz upscale 8x (NEAREST) no grid final para visualização mais nítida, sem distorcer.
     """
     os.makedirs(os.path.dirname(fpath), exist_ok=True)
     batch_vis = _ensure_vis_tensor(batch)
-    vutils.save_image(batch_vis, fpath, nrow=max(1, cols), padding=2)
+
+    # Cria o grid como tensor (C,H,W)
+    grid_tensor = vutils.make_grid(batch_vis, nrow=max(1, cols), padding=2)
+
+    # Converte para PIL e aplica upscale 8x mantendo proporção (mesmo fator em W e H)
+    pil = TF.to_pil_image(grid_tensor)
+    factor = 8  # upscale padrão solicitado
+    new_size = (pil.width * factor, pil.height * factor)
+    pil_up = pil.resize(new_size, resample=Image.NEAREST)
+
+    # Salva no caminho informado
+    pil_up.save(fpath)
     return fpath
 
 
