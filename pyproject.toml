@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patchhub"
+version = "0.0.1"
+description = "PatchHub — utilitários para manipulação de datasets de imagens."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Leonardo Marques de Souza", email = "leonardo.m.souza@outlook.com.br" }]
+# Dica: instale torch/torchvision manualmente conforme sua plataforma.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/LeoPR/patchhub"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

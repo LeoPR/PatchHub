@@ -1,0 +1,1 @@
+# package marker for examples; allows running with "python -m examples.main"
