@@ -1,9 +1,5 @@
-import os
-import sys
+# Arquivo de configuração do pytest para o pacote.
+# Mantido vazio pois a inicialização de path já está em __init__.py
+# e não há fixtures globais ou hooks especiais necessários.
 
-# Adiciona a pasta src/ (projeto) ao sys.path para que imports como
-# "from patchhub import ..." funcionem em todos os testes sem repetição.
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-SRC = os.path.join(ROOT, "src")
-if SRC not in sys.path:
-    sys.path.insert(0, SRC)
+# Se precisar fixtures globais, pode adicionar aqui.
