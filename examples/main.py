@@ -4,6 +4,7 @@ import sys
 import importlib.util
 import json
 
+# Import garantido por examples/__init__.py
 
 import torch
 from patchhub import LabelSubset
@@ -19,16 +20,20 @@ from examples.utils import (
     is_binary_preset,
 )
 
+# Carrega configurações gerais
+CONFIG_PATH = os.path.join(os.path.dirname(__file__), "config.json")
+with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+    config = json.load(f)
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Exemplo: subset -> quantization -> resize (salva PNGs e JSON).")
-    parser.add_argument("--root", type=str, default=".data", help="Pasta raiz para o MNIST (será baixado se necessário).")
-    parser.add_argument("--output-dir", type=str, default="output/mnist", help="Pasta de saída base.")
-    parser.add_argument("--num", type=int, default=12, help="Quantidade total de imagens na grade.")
-    parser.add_argument("--cols", type=int, default=3, help="Quantidade de imagens por linha (colunas).")
-    parser.add_argument("--seed", type=int, default=None, help="Seed para reprodutibilidade (opcional).")
-    parser.add_argument("--train", action="store_true", help="Usar split de treino (padrão).")
-    parser.add_argument("--test", action="store_true", help="Usar split de teste.")
+    parser.add_argument("--root", type=str, default=config.get("data_root", ".data"), help="Pasta raiz para o MNIST (será baixado se necessário).")
+    parser.add_argument("--output-dir", type=str, default=config.get("output_dir", "output/mnist"), help="Pasta de saída base.")
+    parser.add_argument("--num", type=int, default=config.get("default_num", 12), help="Quantidade total de imagens na grade.")
+    parser.add_argument("--cols", type=int, default=config.get("default_cols", 3), help="Quantidade de imagens por linha (colunas).")
+    parser.add_argument("--seed", type=int, default=config.get("default_seed", None), help="Seed para reprodutibilidade (opcional).")
+    parser.add_argument("--train", action="store_true", default=config.get("default_train", True), help="Usar split de treino (padrão).")
+    parser.add_argument("--test", action="store_true", default=config.get("default_test", False), help="Usar split de teste.")
     return parser.parse_args()
 
 
@@ -56,15 +61,19 @@ def main():
     base_run_dir = os.path.join(args.output_dir, run_id)
     _mkdir(base_run_dir)
 
-    # Cria cache de resize no diretório do run (instância única reutilizada)
-    cache_dir = os.path.join(base_run_dir, "resize_cache")
-    _mkdir(cache_dir)
-    # IMPORTANT: shelve/dbm backends expect a filename (base) not an existing directory.
-    # Use um caminho de índice dentro do diretório criado.
-    cache_index_path = os.path.join(cache_dir, "index")  # <-- caminho de arquivo (sem extensão)
-    cache = Cache(backend="shelve", path=cache_index_path, read_mmap=False)
+    # Caches globais na pasta configurada
+    cache_root = config.get("cache_dir", ".cache")
+    _mkdir(cache_root)
+    quant_cache_index = os.path.join(cache_root, config.get("quantization_cache_name", "quantization"))
+    resize_cache_index = os.path.join(cache_root, config.get("resize_cache_name", "resize"))
+
+    quant_cache = Cache(backend="shelve", path=quant_cache_index, read_mmap=False)
+    resize_cache = Cache(backend="shelve", path=resize_cache_index, read_mmap=False)
 
     try:
+        print(f"[INFO] Quantized cache items antes: {len(list(quant_cache.keys()))}")
+        print(f"[INFO] Resize cache items antes: {len(list(resize_cache.keys()))}")
+
         # Diretório "subset"
         subset_dir = os.path.join(base_run_dir, "subset")
         _mkdir(subset_dir)
@@ -98,7 +107,12 @@ def main():
             _mkdir(preset_dir)
 
             # Dataset quantizado e amostra
-            qdataset = QuantizedDataset(subset, ops=ops, cache=True, output_format="torch")
+            qdataset = QuantizedDataset(
+                subset,
+                ops=ops,
+                cache=True,
+                output_format="torch"
+            )
             qbatch, qindices, qlabels, _ = sample_images(qdataset, num=args.num, seed=args.seed)
             save_grid_image(qbatch, os.path.join(preset_dir, "grid.png"), cols=args.cols)
 
@@ -113,7 +127,7 @@ def main():
                 mode="NEAREST",
                 cache=True,
                 output_format="torch",
-                cache_obj=cache,
+                cache_obj=resize_cache,
             )
             r14_batch, _, _, _ = sample_images(rd14, num=args.num, seed=args.seed)
 
@@ -124,7 +138,7 @@ def main():
                 mode="LANCZOS",
                 cache=True,
                 output_format="torch",
-                cache_obj=cache,
+                cache_obj=resize_cache,
             )
             r7_batch, _, _, _ = sample_images(rd7, num=args.num, seed=args.seed)
 
@@ -141,11 +155,18 @@ def main():
             save_grid_image(r14_batch, os.path.join(r14_dir, "grid.png"), cols=args.cols)
             save_grid_image(r7_batch, os.path.join(r7_dir, "grid.png"), cols=args.cols)
 
+        print(f"[INFO] Quantized cache items depois: {len(list(quant_cache.keys()))}")
+        print(f"[INFO] Resize cache items depois: {len(list(resize_cache.keys()))}")
+
         print(f"Saídas salvas em: {base_run_dir}")
     finally:
-        # Fecha o cache seguro
+        # Fecha os caches
         try:
-            cache.close()
+            quant_cache.close()
+        except Exception:
+            pass
+        try:
+            resize_cache.close()
         except Exception:
             pass
 

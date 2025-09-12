@@ -1,0 +1,12 @@
+{
+  "cache_dir": ".cache",
+  "quantization_cache_name": "quantization",
+  "resize_cache_name": "resize",
+  "output_dir": "output/mnist",
+  "data_root": ".data",
+  "default_num": 12,
+  "default_cols": 3,
+  "default_seed": null,
+  "default_train": true,
+  "default_test": false
+}
