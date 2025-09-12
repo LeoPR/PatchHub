@@ -1,3 +1,4 @@
+# (arquivo inteiro; mudanças mínimas dentro de QuantizedDataset.__getitem__ para persistência normalizada)
 """
 Quantization utilities and a QuantizedDataset wrapper.
 
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 import hashlib
+import os
 
 import numpy as np
 
@@ -29,6 +31,12 @@ try:
     import torch
 except Exception:
     torch = None  # type: ignore
+
+# [ADDED] Cache híbrido/persistente de baixo impacto
+try:
+    from patchhub.cache import Cache  # type: ignore
+except Exception:
+    Cache = None  # type: ignore
 
 
 def _as_numpy_float01(img: Any) -> Tuple[np.ndarray, Dict[str, Any]]:
@@ -331,7 +339,7 @@ class ImageQuantizer:
     def clamp_and_cast(img: Any, dtype: str = "uint8", output_format: str = "same") -> Any:
         """
         Clamp and cast to dtype (only 'uint8' supported for now).
-        If dtype == 'uint8' returns image in 0..255 as uint8 when output_format='numpy_uint8',
+        If dtype == 'uint8' returns image in 0..255 as uint8 when output_format=='numpy_uint8',
         or converts to PIL if requested.
         """
         arr, meta = _as_numpy_float01(img)
@@ -375,7 +383,11 @@ class QuantizedDataset:
     ) -> None:
         self.base = base_dataset
         self.ops = list(ops) if ops is not None else []
-        self.cache_local: Dict[Tuple[str, int], Any] = {}
+        # cache local agora usa Cache em memória (mantém semântica atual)
+        if Cache is not None:
+            self.cache_local = Cache(backend="memory", max_entries=None)
+        else:
+            self.cache_local: Dict[Tuple[str, int], Any] = {}
         self.cache = bool(cache)
         self.share_cache_with_base = bool(share_cache_with_base)
         self.output_format = output_format
@@ -389,77 +401,61 @@ class QuantizedDataset:
         return hashlib.sha1(rep.encode("utf-8")).hexdigest()
 
     def __len__(self) -> int:
-        # Delegate length to base wrapper: if base has attribute indices and base is a wrapper,
-        # QuantizedDataset is also wrapper-like, so __len__ is just len(self.base)
         return len(self.base)
 
     @staticmethod
     def _resolve_underlying_dataset_and_index(dataset: Any, idx: int) -> Tuple[Any, int]:
-        """
-        Resolve recursively wrappers that expose 'indices' and 'base' into the ultimate underlying dataset
-        and the corresponding base index.
-        """
         curr = dataset
         curr_idx = int(idx)
         while True:
             if hasattr(curr, "indices") and hasattr(curr, "base"):
-                # assume indices is indexable by curr_idx
                 curr_idx = curr.indices[curr_idx]
                 curr = curr.base
                 continue
             break
         return curr, curr_idx
 
-    def _get_cache_store(self) -> Dict[Any, Any]:
+    def _get_cache_store(self) -> Any:
         """
-        Return the dict to use for shared cache on base dataset (create if needed) or local cache.
+        Retorna a store de cache (compartilhada no base se share_cache_with_base=True; caso contrário, cache local).
+        Para share_cache_with_base, usa Cache híbrido persistente em .cache.
         """
         if self.share_cache_with_base:
-            # resolve underlying dataset object (not wrapper)
             underlying, _ = self._resolve_underlying_dataset_and_index(self.base, 0 if len(self) > 0 else 0)
             if not hasattr(underlying, "_patchhub_quant_cache"):
-                setattr(underlying, "_patchhub_quant_cache", {})
+                if Cache is not None:
+                    # caminho persistente sob .cache (padrão simples e previsível)
+                    shared_path = os.path.join(".cache", "patchhub", "quant", "shared_cache")
+                    setattr(underlying, "_patchhub_quant_cache", Cache(backend="hybrid", path=shared_path, max_entries=1024))
+                else:
+                    setattr(underlying, "_patchhub_quant_cache", {})
             return getattr(underlying, "_patchhub_quant_cache")
         return self.cache_local
 
     def _apply_ops_to_image(self, img: Any) -> Any:
-        """
-        Apply the configured ops in order to the image (img can be PIL/numpy/torch).
-        """
         out = img
         for name, kwargs in self.ops:
             if not hasattr(ImageQuantizer, name):
                 raise ValueError(f"Op de quantização desconhecida: {name}")
             func = getattr(ImageQuantizer, name)
-            # ensure we pass output_format so functions can return requested type
             kw = dict(kwargs)
-            # Only override output_format at final step? We'll pass output_format each op so it keeps format consistent.
             kw.setdefault("output_format", self.output_format)
             out = func(out, **kw)
         return out
 
     def __getitem__(self, idx: int) -> Any:
-        """
-        Retorna item quantizado correspondente ao índice `idx` no wrapper.
-        Mantém a estrutura de retorno do base dataset (assume pelo menos (image, label)).
-        """
-        # Resolve underlying dataset and index for cache key
         underlying, base_idx = self._resolve_underlying_dataset_and_index(self.base, idx)
 
-        # Cache key is (ops_sig, base_idx)
         cache_key = (self._ops_sig, int(base_idx))
 
         cache_store = self._get_cache_store() if self.cache else None
 
-        if self.cache and cache_key in cache_store:
+        if self.cache and cache_store is not None and cache_key in cache_store:
             quantized_image = cache_store[cache_key]
-            # fetch label/other fields from base (call the wrapper's __getitem__ to preserve transforms/structure)
             base_item = self._fetch_base_item_for_return(idx)
             return self._rebuild_return_from_quantized(quantized_image, base_item)
 
-        # Fetch original item using wrapper (so transforms applied by wrappers are respected)
         base_item = self._fetch_base_item_for_return(idx)
-        # Extract image and other parts
         if isinstance(base_item, (tuple, list)) and len(base_item) >= 1:
             image = base_item[0]
             rest = tuple(base_item[1:])
@@ -469,27 +465,44 @@ class QuantizedDataset:
 
         quantized_image = self._apply_ops_to_image(image)
 
-        if self.cache:
-            cache_store[cache_key] = quantized_image
+        if self.cache and cache_store is not None:
+            # Se cache_store suportar disco, persiste representacao disk-safe (numpy_uint8)
+            try:
+                # preferimos usar a API pública set_disk_only quando disponível
+                if hasattr(cache_store, "set_disk_only") and Cache is not None:
+                    disk_val = ImageQuantizer.clamp_and_cast(quantized_image, dtype="uint8", output_format="numpy_uint8")
+                    # grava somente no disco (não sobrescreve a memória do cache)
+                    cache_store.set_disk_only(cache_key, disk_val)
+                    # assegura que a camada de memória (se existir no cache compartilhado) contenha o objeto original
+                    if getattr(cache_store, "_mem", None) is not None:
+                        try:
+                            cache_store._mem[cache_key] = quantized_image
+                            try:
+                                cache_store._mem.move_to_end(cache_key)
+                            except Exception:
+                                pass
+                        except Exception:
+                            # fallback: escrever via API pública (poderá sobrescrever disco mem->disk, mas é fallback raro)
+                            cache_store[cache_key] = quantized_image
+                else:
+                    # fallback: behavior antigo - grava o objeto diretamente (p.ex. memory backend ou dict)
+                    cache_store[cache_key] = quantized_image
+            except Exception:
+                # em caso de qualquer erro de cache, não bloquear o retorno do item
+                try:
+                    cache_store[cache_key] = quantized_image
+                except Exception:
+                    pass
 
-        # Repack and return with same structure
         if rest:
             return (quantized_image, *rest)
         return quantized_image
 
     def _fetch_base_item_for_return(self, wrapper_idx: int) -> Any:
-        """
-        Fetch the dataset item using the wrapper's __getitem__ chain so that transforms are applied.
-        We call self.base[wrapper_idx] (not underlying[base_idx]) because the wrapper layers might
-        define transforms or remapping that we want to preserve for label/other metadata.
-        """
         return self.base[wrapper_idx]
 
     @staticmethod
     def _rebuild_return_from_quantized(quantized_image: Any, base_item: Any) -> Any:
-        """
-        Rebuild the return structure using quantized_image and the rest of base_item.
-        """
         if isinstance(base_item, (tuple, list)) and len(base_item) >= 1:
             rest = tuple(base_item[1:])
             if rest:
@@ -500,12 +513,32 @@ class QuantizedDataset:
 
     def get_cached_indices(self) -> List[int]:
         """Retorna a lista de base indices que estão no cache local (não considera cache compartilhado)."""
-        return [k[1] for k in self.cache_local.keys()]
+        try:
+            keys = self.cache_local.keys()
+            out: List[int] = []
+            for k in keys:
+                try:
+                    if isinstance(k, tuple) and len(k) == 2:
+                        out.append(int(k[1]))
+                    elif isinstance(k, str) and ":" in k:
+                        out.append(int(k.rsplit(":", 1)[-1]))
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return [k[1] for k in getattr(self, "cache_local", {}).keys()]  # type: ignore
 
     def clear_cache(self) -> None:
         """Limpa cache local e, se configurado para share_cache_with_base, limpa o cache no dataset base também."""
-        self.cache_local.clear()
+        try:
+            if hasattr(self, "cache_local") and self.cache_local is not None:
+                self.cache_local.clear()
+        except Exception:
+            pass
         if self.share_cache_with_base:
             underlying, _ = self._resolve_underlying_dataset_and_index(self.base, 0 if len(self) > 0 else 0)
             if hasattr(underlying, "_patchhub_quant_cache"):
-                getattr(underlying, "_patchhub_quant_cache").clear()
+                try:
+                    getattr(underlying, "_patchhub_quant_cache").clear()
+                except Exception:
+                    pass
