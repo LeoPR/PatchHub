@@ -4,21 +4,12 @@ import sys
 import importlib.util
 import json
 
-# Importa patchhub instalado; se não encontrar, usa o src/ local do repo.
-if importlib.util.find_spec("patchhub") is None:
-    src_override = os.environ.get("PATCHHUB_SRC")
-    if src_override:
-        src_path = os.path.abspath(src_override)
-    else:
-        ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        src_path = os.path.join(ROOT, "src")
-    if os.path.isdir(src_path) and src_path not in sys.path:
-        sys.path.insert(0, src_path)
 
 import torch
 from patchhub import LabelSubset
 from patchhub.quantization import QuantizedDataset
 from patchhub.resize import ResizedDataset
+from patchhub.cache import Cache
 
 from examples.utils import (
     sample_images,
@@ -65,68 +56,98 @@ def main():
     base_run_dir = os.path.join(args.output_dir, run_id)
     _mkdir(base_run_dir)
 
-    # Diretório "subset"
-    subset_dir = os.path.join(base_run_dir, "subset")
-    _mkdir(subset_dir)
+    # Cria cache de resize no diretório do run (instância única reutilizada)
+    cache_dir = os.path.join(base_run_dir, "resize_cache")
+    _mkdir(cache_dir)
+    # IMPORTANT: shelve/dbm backends expect a filename (base) not an existing directory.
+    # Use um caminho de índice dentro do diretório criado.
+    cache_index_path = os.path.join(cache_dir, "index")  # <-- caminho de arquivo (sem extensão)
+    cache = Cache(backend="shelve", path=cache_index_path, read_mmap=False)
 
-    # 1) Amostra original (PNG + JSON)
-    orig_batch, orig_indices, orig_labels, used_seed = sample_images(subset, num=args.num, seed=args.seed)
-    save_grid_image(orig_batch, os.path.join(subset_dir, "original.png"), cols=args.cols)
+    try:
+        # Diretório "subset"
+        subset_dir = os.path.join(base_run_dir, "subset")
+        _mkdir(subset_dir)
 
-    subset_meta = {
-        "run_id": run_id,
-        "dataset": "MNIST",
-        "split": split_name,
-        "seed": used_seed,
-        "count": len(orig_indices),
-        "indices": [int(i) for i in orig_indices],
-        "labels": [int(l) for l in orig_labels],
-        "classes_selected": subset.get_selected_classes(),
-        "classes_param": subset.classes_param,
-        "per_class": subset.per_class,
-    }
-    with open(os.path.join(subset_dir, "subset_meta.json"), "w", encoding="utf-8") as f:
-        json.dump(subset_meta, f, ensure_ascii=False, indent=2)
+        # 1) Amostra original (PNG + JSON)
+        orig_batch, orig_indices, orig_labels, used_seed = sample_images(subset, num=args.num, seed=args.seed)
+        save_grid_image(orig_batch, os.path.join(subset_dir, "original.png"), cols=args.cols)
 
-    # 2) Quantization (um PNG por preset)
-    presets = quantization_presets()
-    quant_root = os.path.join(subset_dir, "quantization")
-    _mkdir(quant_root)
+        subset_meta = {
+            "run_id": run_id,
+            "dataset": "MNIST",
+            "split": split_name,
+            "seed": used_seed,
+            "count": len(orig_indices),
+            "indices": [int(i) for i in orig_indices],
+            "labels": [int(l) for l in orig_labels],
+            "classes_selected": subset.get_selected_classes(),
+            "classes_param": subset.classes_param,
+            "per_class": subset.per_class,
+        }
+        with open(os.path.join(subset_dir, "subset_meta.json"), "w", encoding="utf-8") as f:
+            json.dump(subset_meta, f, ensure_ascii=False, indent=2)
 
-    for preset_name, ops in presets.items():
-        preset_dir = os.path.join(quant_root, preset_name)
-        _mkdir(preset_dir)
+        # 2) Quantization (um PNG por preset)
+        presets = quantization_presets()
+        quant_root = os.path.join(subset_dir, "quantization")
+        _mkdir(quant_root)
 
-        # Dataset quantizado e amostra
-        qdataset = QuantizedDataset(subset, ops=ops, cache=True, output_format="torch")
-        qbatch, qindices, qlabels, _ = sample_images(qdataset, num=args.num, seed=args.seed)
-        save_grid_image(qbatch, os.path.join(preset_dir, "grid.png"), cols=args.cols)
+        for preset_name, ops in presets.items():
+            preset_dir = os.path.join(quant_root, preset_name)
+            _mkdir(preset_dir)
 
-        # 3) Resize dentro de cada quantização (um PNG por variante)
-        resize_root = os.path.join(preset_dir, "resize")
-        _mkdir(resize_root)
+            # Dataset quantizado e amostra
+            qdataset = QuantizedDataset(subset, ops=ops, cache=True, output_format="torch")
+            qbatch, qindices, qlabels, _ = sample_images(qdataset, num=args.num, seed=args.seed)
+            save_grid_image(qbatch, os.path.join(preset_dir, "grid.png"), cols=args.cols)
 
-        # 14x14 NEAREST
-        rd14 = ResizedDataset(qdataset, size_spec="p:14x14", mode="NEAREST", cache=True, output_format="torch")
-        r14_batch, _, _, _ = sample_images(rd14, num=args.num, seed=args.seed)
-        # 7x7 LANCZOS
-        rd7 = ResizedDataset(qdataset, size_spec="p:7x7", mode="LANCZOS", cache=True, output_format="torch")
-        r7_batch, _, _, _ = sample_images(rd7, num=args.num, seed=args.seed)
+            # 3) Resize dentro de cada quantização (um PNG por variante)
+            resize_root = os.path.join(preset_dir, "resize")
+            _mkdir(resize_root)
 
-        # Re-binariza se preset binário (mantém artefatos do interpolador e normaliza para 0/1)
-        if is_binary_preset(ops):
-            r14_batch = (r14_batch >= 0.5).float()
-            r7_batch = (r7_batch >= 0.5).float()
+            # 14x14 NEAREST
+            rd14 = ResizedDataset(
+                qdataset,
+                size_spec="p:14x14",
+                mode="NEAREST",
+                cache=True,
+                output_format="torch",
+                cache_obj=cache,
+            )
+            r14_batch, _, _, _ = sample_images(rd14, num=args.num, seed=args.seed)
 
-        r14_dir = os.path.join(resize_root, "14x14_NEAREST")
-        r7_dir = os.path.join(resize_root, "7x7_LANCZOS")
-        _mkdir(r14_dir)
-        _mkdir(r7_dir)
+            # 7x7 LANCZOS
+            rd7 = ResizedDataset(
+                qdataset,
+                size_spec="p:7x7",
+                mode="LANCZOS",
+                cache=True,
+                output_format="torch",
+                cache_obj=cache,
+            )
+            r7_batch, _, _, _ = sample_images(rd7, num=args.num, seed=args.seed)
 
-        save_grid_image(r14_batch, os.path.join(r14_dir, "grid.png"), cols=args.cols)
-        save_grid_image(r7_batch, os.path.join(r7_dir, "grid.png"), cols=args.cols)
+            # Re-binariza se preset binário (mantém artefatos do interpolador e normaliza para 0/1)
+            if is_binary_preset(ops):
+                r14_batch = (r14_batch >= 0.5).float()
+                r7_batch = (r7_batch >= 0.5).float()
 
-    print(f"Saídas salvas em: {base_run_dir}")
+            r14_dir = os.path.join(resize_root, "14x14_NEAREST")
+            r7_dir = os.path.join(resize_root, "7x7_LANCZOS")
+            _mkdir(r14_dir)
+            _mkdir(r7_dir)
+
+            save_grid_image(r14_batch, os.path.join(r14_dir, "grid.png"), cols=args.cols)
+            save_grid_image(r7_batch, os.path.join(r7_dir, "grid.png"), cols=args.cols)
+
+        print(f"Saídas salvas em: {base_run_dir}")
+    finally:
+        # Fecha o cache seguro
+        try:
+            cache.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

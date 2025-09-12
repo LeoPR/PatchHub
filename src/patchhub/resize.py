@@ -5,21 +5,8 @@ Resize utilities and a ResizedDataset wrapper.
 - ResizedDataset: wrapper dataset que aplica resize lazy no __getitem__.
   - Cache local por wrapper (cache=True) e cache compartilhado opt-in no dataset base
     via atributo `_patchkit_resize_cache` (share_cache_with_base=True).
-
-Assume Pillow está disponível (nenhum fallback implementado). Aceita PIL.Image, numpy.ndarray (HWC ou HxW)
-e torch.Tensor (CHW ou HWC). Por padrão retorna o mesmo tipo de entrada (output_format='same').
-
-Size specification (size_spec):
- - Inteiro n:
-    - se ratio_mode == "div" (default): divide dimensões por n -> metade se n==2
-    - se ratio_mode == "mult": multiplica dimensões por n
- - Tupla (h, w) ou lista -> pixels absolutos
- - String:
-    - "p:HxW" ou "p:H" ou "H x W" (ex: "14x14" ou "p:14") -> pixels absolutos
-    - "r:mxn" ou "r:m" -> proporção (multiplicador)
-      Ex.: "r:2x3" -> H*2, W*3 ; "r:2" -> H*2,W*2
-
-Interpolation modes: NEAREST_EXACT, NEAREST, BILINEAR, BICUBIC, LANCZOS
+  - Novo: aceita `cache_obj` opcional (qualquer objeto mapeável com interface dict-like,
+    p.ex. uma instância de patchhub.cache.Cache). Quando passado, será usado como store.
 """
 from __future__ import annotations
 
@@ -256,7 +243,9 @@ class ResizedDataset:
       base_dataset: dataset com __len__ e __getitem__ retornando (image, label, ...)
       size_spec: ver doc acima (int, tuple, str)
       mode: interpolação
-      cache: ativa cache local por-wrapper
+      cache: ativa cache local por-wrapper (bool). Se True, usa cache interno (dict) por wrapper.
+      cache_obj: opcional, objeto mapeável (dict-like) a ser usado como store de cache (p.ex. patchhub.cache.Cache).
+                 Se fornecido, será usado diretamente (ignorando cache_local), e a flag `cache` será considerada True.
       share_cache_with_base: se True, usa/gera atributo `_patchkit_resize_cache` no dataset subjacente
       output_format: 'same'|'pil'|'numpy'|'torch'
       ratio_mode: 'div'|'mult' (default 'div')
@@ -271,16 +260,19 @@ class ResizedDataset:
         share_cache_with_base: bool = False,
         output_format: str = "same",
         ratio_mode: str = "div",
+        cache_obj: Optional[Any] = None,
     ) -> None:
         self.base = base_dataset
         self.size_spec = size_spec
         self.mode = mode
-        self.cache = bool(cache)
+        self.cache = bool(cache) or (cache_obj is not None)
         self.share_cache_with_base = bool(share_cache_with_base)
         self.output_format = output_format
         self.ratio_mode = ratio_mode
         self.cache_local: Dict[Tuple[str, int], Any] = {}
         self._size_sig = _size_sig(size_spec, ratio_mode)
+        # novo: cache_obj externo (p.ex. patchhub.cache.Cache). Se definido, será retornado por _get_cache_store()
+        self.cache_obj = cache_obj
 
     def __len__(self) -> int:
         return len(self.base)
@@ -297,7 +289,18 @@ class ResizedDataset:
             break
         return curr, curr_idx
 
-    def _get_cache_store(self) -> Dict[Any, Any]:
+    def _get_cache_store(self) -> Any:
+        """
+        Retorna o armazenamento de cache a ser usado:
+         - Se cache_obj foi passado no construtor -> retorna ele.
+         - Se share_cache_with_base -> retorna (ou cria) atributo _patchkit_resize_cache no dataset base.
+         - Senao retorna o cache_local (dict).
+        O objeto retornado deve suportar __contains__, __getitem__, __setitem__, keys() idealmente.
+        """
+        # prioridade ao cache_obj externo quando presente
+        if self.cache_obj is not None:
+            return self.cache_obj
+
         if self.share_cache_with_base:
             underlying, _ = self._resolve_underlying_dataset_and_index(self.base, 0 if len(self) > 0 else 0)
             if not hasattr(underlying, "_patchkit_resize_cache"):
@@ -313,10 +316,15 @@ class ResizedDataset:
         key = (self._size_sig, self.mode, self.ratio_mode, int(base_idx))
         cache_store = self._get_cache_store() if self.cache else None
 
-        if self.cache and key in cache_store:
-            resized_img = cache_store[key]
-            base_item = self._fetch_base_item_for_return(idx)
-            return self._rebuild_return_from_resized(resized_img, base_item)
+        # se cache_store suportar __contains__ e key in cache_store, usamos
+        try:
+            if self.cache and cache_store is not None and key in cache_store:
+                resized_img = cache_store[key]
+                base_item = self._fetch_base_item_for_return(idx)
+                return self._rebuild_return_from_resized(resized_img, base_item)
+        except Exception:
+            # qualquer erro de leitura do cache -> comporta-se como miss
+            pass
 
         base_item = self._fetch_base_item_for_return(idx)
         if isinstance(base_item, (tuple, list)) and len(base_item) >= 1:
@@ -329,7 +337,12 @@ class ResizedDataset:
         resized_img = self._apply_resize(image)
 
         if self.cache:
-            cache_store[key] = resized_img
+            try:
+                if cache_store is not None:
+                    cache_store[key] = resized_img
+            except Exception:
+                # falha ao escrever no cache não deve interromper pipeline
+                pass
 
         if rest:
             return (resized_img, *rest)
@@ -348,11 +361,53 @@ class ResizedDataset:
         return resized_image
 
     def get_cached_indices(self) -> Sequence[int]:
-        return [k[3] for k in self.cache_local.keys()]
+        """
+        Retorna índices que estão em cache_local (somente cache_local/dict local).
+        Para stores externos (e.g. patchhub.cache.Cache) isso tenta extrair índices
+        de chaves que sejam tuplas (prefix, mode, ratio_mode, idx), mas não analisa
+        strings serializadas. Implementação mínima por simplicidade.
+        """
+        store = self._get_cache_store()
+        indices = []
+        try:
+            # tenta iterar keys do store
+            keys = list(store.keys())
+            for k in keys:
+                if isinstance(k, tuple) and len(k) >= 4:
+                    try:
+                        indices.append(int(k[3]))
+                    except Exception:
+                        pass
+        except Exception:
+            # se não for iterável ou ocorrer erro, devolve lista vazia
+            pass
+        return indices
 
     def clear_cache(self) -> None:
-        self.cache_local.clear()
+        """
+        Limpa o cache do wrapper. Se share_cache_with_base limpa também o cache do base.
+        Se store externo tem método clear(), chama-o; caso contrário tenta esvaziar dict-like.
+        """
+        # limpa cache_local sempre
+        try:
+            self.cache_local.clear()
+        except Exception:
+            pass
+
+        # se cache_obj externo estiver presente, tenta clear() nele
+        if self.cache_obj is not None:
+            try:
+                if hasattr(self.cache_obj, "clear"):
+                    self.cache_obj.clear()
+                    return
+            except Exception:
+                pass
+
+        # se share_cache_with_base, limpa o cache no underlying dataset
         if self.share_cache_with_base:
             underlying, _ = self._resolve_underlying_dataset_and_index(self.base, 0 if len(self) > 0 else 0)
             if hasattr(underlying, "_patchkit_resize_cache"):
-                getattr(underlying, "_patchkit_resize_cache").clear()
+                try:
+                    getattr(underlying, "_patchkit_resize_cache").clear()
+                except Exception:
+                    pass

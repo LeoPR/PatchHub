@@ -7,15 +7,15 @@ Cache genérico com backends:
 - 'hybrid-diskcache' : memória + diskcache index
 
 Serialização automática (configurável):
-- numpy.ndarray -> .npz (np.savez_compressed)
+- numpy.ndarray -> .npz (np.savez_compressed) por padrão, ou .npy quando read_mmap=True (para suportar memmap)
 - dict[str, ndarray] -> .npz (named arrays)
 - list/tuple of ndarray -> .npz (arr_0, arr_1, ...)
 - outros objetos -> pickle + gzip -> .pkl.gz
 
-Parâmetros novos:
+Parâmetros:
 - force_pickle_for_types: Optional[Tuple[type,...]] -> força pickle+gzip para instâncias desses tipos
-- prefer_npy: bool -> preferência explícita por .npz quando aplicável (default True)
-- read_mmap: bool -> se True, lê .npz com mmap_mode='r' (retorna memmap para arrays grandes)
+- prefer_npy: bool -> preferência por formatos numpy quando aplicável (mantido)
+- read_mmap: bool -> se True, lê .npy/.npz com mmap_mode='r' quando possível (memmap é suportado apenas para .npy)
 
 Mantém:
 - compact() (remove órfãos / entradas quebradas)
@@ -125,8 +125,8 @@ class Cache:
           max_entries: limite LRU em memória (None para ilimitado)
           verify_checksum: validar SHA-256 na leitura
           force_pickle_for_types: tupla de tipos para os quais sempre usar pickle+gzip (p.ex. (MyClass,))
-          prefer_npy: quando aplicável, preferir npz para containers de arrays (True por padrão)
-          read_mmap: se True, usa np.load(..., mmap_mode='r') para ler .npz (útil para arrays grandes)
+          prefer_npy: quando aplicável, preferir formatos numpy (True por padrão)
+          read_mmap: se True, usa np.load(..., mmap_mode='r') quando possível (.npy)
         """
         backend_req = str(backend).lower()
         allowed = ("memory", "shelve", "hybrid", "diskcache", "hybrid-diskcache")
@@ -234,7 +234,7 @@ class Cache:
     def _save_value_to_file(self, value: Any, key_str: str) -> Tuple[str, str, str]:
         """
         Serializa value para arquivo. Retorna (filename, sha_hex, serializer_name).
-        Serializer_name é 'npz' ou 'pkl_gz'.
+        Serializer_name é 'npz', 'npy' ou 'pkl_gz'.
         """
         base = self._disk_file_base(key_str)
         if not base:
@@ -251,26 +251,44 @@ class Cache:
                 os.replace(tmp, fname)
                 return os.path.basename(fname), sha, "pkl_gz"
 
-        # Decide serializer por conteúdo (mantendo prefer_npy)
-        # Para os casos npz faremos write para um tmp_base e detectaremos o arquivo
-        # real gerado pelo numpy (que pode adicionar .npz).
-        # 1) numpy.ndarray -> npz single
+        # 1) numpy.ndarray -> npy (quando read_mmap=True) ou npz (read_mmap=False)
         if isinstance(value, np.ndarray):
-            fname = base + ".npz"
-            tmp_base = fname + ".tmp"
-            # write to tmp_base (numpy may create tmp_base or tmp_base + ".npz")
-            np.savez_compressed(tmp_base, value)
-            candidate = tmp_base if os.path.exists(tmp_base) else tmp_base + ".npz"
-            if not os.path.exists(candidate):
-                candidate = tmp_base + ".npz"
-            sha = _sha256_file(candidate)
-            os.replace(candidate, fname)
-            try:
-                if os.path.exists(tmp_base):
-                    os.remove(tmp_base)
-            except Exception:
-                pass
-            return os.path.basename(fname), sha, "npz"
+            if self.read_mmap:
+                # salvar .npy para suportar memmap posteriormente
+                fname = base + ".npy"
+                tmp_base = base + ".tmp"  # np.save adicionará .npy
+                np.save(tmp_base, value, allow_pickle=False)
+                candidate = tmp_base + ".npy"
+                sha = _sha256_file(candidate)
+                os.replace(candidate, fname)
+                # limpeza de sobras
+                try:
+                    if os.path.exists(tmp_base):
+                        os.remove(tmp_base)
+                except Exception:
+                    pass
+                try:
+                    if os.path.exists(candidate):
+                        os.remove(candidate)
+                except Exception:
+                    pass
+                return os.path.basename(fname), sha, "npy"
+            else:
+                # manter .npz para compatibilidade com testes existentes
+                fname = base + ".npz"
+                tmp_base = fname + ".tmp"
+                np.savez_compressed(tmp_base, value)
+                candidate = tmp_base if os.path.exists(tmp_base) else tmp_base + ".npz"
+                if not os.path.exists(candidate):
+                    candidate = tmp_base + ".npz"
+                sha = _sha256_file(candidate)
+                os.replace(candidate, fname)
+                try:
+                    if os.path.exists(tmp_base):
+                        os.remove(tmp_base)
+                except Exception:
+                    pass
+                return os.path.basename(fname), sha, "npz"
 
         # 2) dict[str, ndarray] -> npz named (se prefer_npy True)
         if isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, np.ndarray) for k, v in value.items()):
@@ -290,7 +308,7 @@ class Cache:
                     pass
                 return os.path.basename(fname), sha, "npz"
 
-        # 3) list/tuple of ndarray -> npz arr_0... (se prefer_npy True)
+        # 3) list/tuple of ndarray -> npz arr_0...
         if isinstance(value, (list, tuple)) and all(isinstance(v, np.ndarray) for v in value):
             if self.prefer_npy:
                 fname = base + ".npz"
@@ -320,9 +338,18 @@ class Cache:
 
     def _load_value_from_file_meta(self, meta: Dict[str, Any]) -> Any:
         fname = os.path.join(self._disk_dir, meta["filename"])
-        serializer = meta.get("serializer", "npz" if meta.get("filename", "").endswith(".npz") else "pkl_gz")
+        # Detecta serializer pelo meta/filename
+        serializer = meta.get("serializer")
+        if not serializer:
+            if meta.get("filename", "").endswith(".npz"):
+                serializer = "npz"
+            elif meta.get("filename", "").endswith(".npy"):
+                serializer = "npy"
+            else:
+                serializer = "pkl_gz"
+
         if serializer == "npz":
-            # use mmap_mode when requested to avoid loading whole arrays into RAM
+            # Observação: mmap_mode não tem efeito em .npz (zip); retorna ndarray normal
             if self.read_mmap:
                 with np.load(fname, allow_pickle=False, mmap_mode="r") as npz:
                     keys = list(npz.keys())
@@ -335,6 +362,11 @@ class Cache:
                     if len(keys) == 1 and keys[0] == "arr_0":
                         return npz["arr_0"]
                     return {k: npz[k] for k in keys}
+        elif serializer == "npy":
+            if self.read_mmap:
+                return np.load(fname, mmap_mode="r", allow_pickle=False)
+            else:
+                return np.load(fname, allow_pickle=False)
         else:
             with gzip.open(fname, "rb") as gz:
                 return pickle.load(gz)
@@ -474,7 +506,7 @@ class Cache:
         Comportamento especial:
         - Se o backend resolvido usa shelve (self.backend em ('shelve','hybrid')), grava o objeto
           diretamente no shelf (mantendo compatibilidade com casos que esperam o objeto no índice).
-        - Caso contrário (p.ex. diskcache), grava como arquivo (.npz/.pkl.gz) e salva metadata.
+        - Caso contrário (p.ex. diskcache), grava como arquivo (.npz/.npy/.pkl.gz) e salva metadata.
         """
         if self._disk is None:
             self.__setitem__(key, value)
@@ -482,7 +514,6 @@ class Cache:
         k = _key_to_str(key)
         with self._lock:
             try:
-                # Se o backend é shelve/hybrid (shelf index), escrevemos diretamente no shelf.
                 if self.backend in ("shelve", "hybrid"):
                     try:
                         self._disk[k] = value  # type: ignore
@@ -492,10 +523,9 @@ class Cache:
                             pass
                         return
                     except Exception:
-                        # fallback para arquivo se algo falhar ao gravar no shelf
+                        # fallback para arquivo
                         pass
 
-                # Para outros backends (ex. diskcache) ou fallback: escreve arquivo e metadata
                 if isinstance(value, (np.ndarray, list, tuple, dict)) or any(isinstance(value, t) for t in self.force_pickle_for_types):
                     filename, sha, serializer = self._save_value_to_file(value, k)
                     self._disk[k] = {"type": "file", "filename": filename, "sha256": sha, "serializer": serializer, "ver": FILE_FORMAT_VERSION}  # type: ignore
@@ -577,7 +607,7 @@ class Cache:
             if self._disk_dir and os.path.isdir(self._disk_dir):
                 try:
                     for name in os.listdir(self._disk_dir):
-                        if name.endswith(".npz") or name.endswith(".pkl.gz"):
+                        if name.endswith(".npz") or name.endswith(".pkl.gz") or name.endswith(".npy"):
                             fpath = os.path.join(self._disk_dir, name)
                             try:
                                 os.remove(fpath)
@@ -623,7 +653,7 @@ class Cache:
             if self._disk_dir and os.path.isdir(self._disk_dir):
                 try:
                     for name in os.listdir(self._disk_dir):
-                        if not (name.endswith(".npz") or name.endswith(".pkl.gz")):
+                        if not (name.endswith(".npz") or name.endswith(".pkl.gz") or name.endswith(".npy")):
                             continue
                         if name in referenced:
                             kept += 1

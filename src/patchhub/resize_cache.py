@@ -4,21 +4,32 @@ de resize original.
 
 Como usar:
 - from patchhub.resize_cache import make_cached_resize
-- cached_fn = make_cached_resize(cache=Cache(...), resize_fn=your_resize_fn, store_disk_only=False)
+- cached_fn = make_cached_resize(
+      cache=Cache(...),
+      resize_fn=your_resize_fn,
+      prefix="resize",
+      namespace=None,
+      version=1,
+      dataset_id=None,
+      min_bytes_for_disk_only=None,
+      store_disk_only=False
+  )
 - out = cached_fn(image, size, **kwargs)
 
 Detalhes:
-- A chave do cache é gerada a partir de um hash do conteúdo da imagem + tamanho + kwargs.
+- A chave do cache é gerada a partir de:
+  (prefix, namespace, version, dataset_id, sha256(image), size, kwargs_ordenados)
 - No miss, chama resize_fn(image, size, **kwargs), armazena o resultado no cache e retorna.
-- Pode optar por armazenar somente no disco (store_disk_only=True) usando cache.set_disk_only.
-- Mantém o tipo de retorno da função (se a função retornar PIL.Image, será retornada PIL.Image).
+- Pode optar por armazenar somente no disco (store_disk_only=True) ou ativar um threshold
+  (min_bytes_for_disk_only) para gravar grandes resultados somente no disco.
+- Mantém o tipo de retorno da função (np.ndarray, PIL.Image, etc.).
 """
 from __future__ import annotations
 
 import hashlib
 import io
 import pickle
-from typing import Any, Callable, Tuple
+from typing import Any, Callable, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -37,14 +48,11 @@ def _image_to_bytes(img: Any) -> bytes:
         meta = f"nd|{arr.shape}|{arr.dtype}".encode("utf-8")
         return meta + b"::" + arr.tobytes()
     if isinstance(img, Image.Image):
-        # usar modo, size e bytes brutos (tobytes) para identificar imagem
         meta = f"pil|{img.mode}|{img.size}".encode("utf-8")
         return meta + b"::" + img.tobytes()
-    # fallback: pickle (menos eficiente, mas seguro)
     try:
         return b"pkl::" + pickle.dumps(img, protocol=pickle.HIGHEST_PROTOCOL)
     except Exception:
-        # última tentativa: repr
         return repr(img).encode("utf-8")
 
 
@@ -54,48 +62,87 @@ def _image_hash(img: Any) -> str:
 
 
 def _normalize_size(size: Tuple[int, int]) -> Tuple[int, int]:
-    # garante que seja tupla de ints (w,h) ou (h,w) conforme sua API; deixamos como passada
     return tuple(int(x) for x in size)
+
+
+def _approx_size_bytes(obj: Any) -> int:
+    """
+    Estima o tamanho do objeto em bytes para decidir store_disk_only automático.
+    """
+    try:
+        if isinstance(obj, np.ndarray):
+            return int(obj.nbytes)
+        if isinstance(obj, Image.Image):
+            # raw bytes (modo determinístico)
+            return len(obj.tobytes())
+        # fallback: pickle
+        return len(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL))
+    except Exception:
+        # pior caso: palpite pequeno
+        return 0
 
 
 def make_cached_resize(
     cache: Cache,
-    resize_fn: Callable[[Any, Tuple[int, int], Any], Any],
+    resize_fn: Callable[[Any, Tuple[int, int]], Any],
     *,
     prefix: str = "resize",
+    namespace: Optional[str] = None,
+    version: int = 1,
+    dataset_id: Optional[str] = None,
+    min_bytes_for_disk_only: Optional[int] = None,
     store_disk_only: bool = False,
-) -> Callable[[Any, Tuple[int, int], Any], Any]:
+) -> Callable[[Any, Tuple[int, int]], Any]:
     """
     Retorna uma função que faz resize usando resize_fn com cache.
 
     Args:
       cache: instância de patchhub.cache.Cache
-      resize_fn: função original (image, size, **kwargs) -> result (np.ndarray or PIL.Image or outro)
+      resize_fn: função original (image, size, **kwargs) -> result (np.ndarray, PIL.Image, etc.)
       prefix: prefixo textual para a chave (útil para distinguir caches)
-      store_disk_only: se True, ao gravar para o cache usa cache.set_disk_only(key, value),
-                       senão usa cache[key] = value (memória+disco).
+      namespace: namespace lógico adicional (p.ex. "train", "val", "mnist")
+      version: versão do algoritmo (ao mudar, evita colisão com entradas antigas)
+      dataset_id: identificador da origem dos dados (p.ex. caminho, nome do dataset)
+      min_bytes_for_disk_only: se definido, e o resultado exceder esse tamanho, grava usando set_disk_only
+      store_disk_only: força gravar sempre com set_disk_only independentemente do tamanho
     """
     def cached(image: Any, size: Tuple[int, int], **fn_kwargs: Any) -> Any:
         sz = _normalize_size(size)
         img_hash = _image_hash(image)
-        # key lógica: tuple, a Cache cuidará de serializar para string quando necessário
-        key = (prefix, img_hash, sz, tuple(sorted(fn_kwargs.items())))
-        # Tenta obter do cache
+        # kwargs ordenados para determinismo; assumimos valores hashable/serializáveis
+        kw_tuple = tuple(sorted(fn_kwargs.items()))
+        key = (prefix, namespace, int(version), dataset_id, img_hash, sz, kw_tuple)
+
+        # tenta obter do cache
         try:
             val = cache[key]
             return val
         except KeyError:
-            # miss -> computa
-            result = resize_fn(image, sz, **fn_kwargs)
-            # armazena no cache; se preferir set_disk_only (não promover à memória) use set_disk_only
+            pass
+
+        # miss -> computa
+        result = resize_fn(image, sz, **fn_kwargs)
+
+        # decide se armazena apenas em disco
+        use_disk_only = bool(store_disk_only)
+        if not use_disk_only and (min_bytes_for_disk_only is not None):
             try:
-                if store_disk_only and hasattr(cache, "set_disk_only"):
-                    cache.set_disk_only(key, result)
-                else:
-                    cache[key] = result
+                if _approx_size_bytes(result) >= int(min_bytes_for_disk_only):
+                    use_disk_only = True
             except Exception:
-                # falha ao escrever no cache não deve quebrar pipeline
+                # se falhar cálculo, ignora threshold
                 pass
-            return result
+
+        # grava no cache
+        try:
+            if use_disk_only and hasattr(cache, "set_disk_only"):
+                cache.set_disk_only(key, result)
+            else:
+                cache[key] = result
+        except Exception:
+            # falha ao escrever no cache não deve quebrar pipeline
+            pass
+
+        return result
 
     return cached
