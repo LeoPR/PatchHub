@@ -1,7 +1,19 @@
 {
   "cache_dir": ".cache",
-  "quantization_cache_name": "quantization",
-  "resize_cache_name": "resize",
+  "caches": {
+    "quantization": {
+      "backend": "hybrid",
+      "name": "quantization",
+      "path": null,
+      "read_mmap": false
+    },
+    "resize": {
+      "backend": "hybrid",
+      "name": "resize",
+      "path": null,
+      "read_mmap": false
+    }
+  },
   "output_dir": "output/mnist",
   "data_root": ".data",
   "default_num": 12,
